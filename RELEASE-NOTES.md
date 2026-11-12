@@ -3,6 +3,7 @@
 * Shackleton major overhaul (thanks dcct)
 * Bug fix - Closing get peer list call in user grpc service correctly
 * Bug fix - Apply a max coin value to outputs
+* Add .bazelrc and .bazelversion
 
 ## 2.2
 
