@@ -51,6 +51,45 @@ public class WalletUtil
    */
   public static final int WALLET_DB_VERSION = 5;
 
+  public interface WalletFileCodec
+  {
+    WalletDatabase read(File file) throws Exception;
+    void write(WalletDatabase db, File file) throws Exception;
+  }
+
+  public static final WalletFileCodec RAW_FILE_CODEC = new WalletFileCodec()
+  {
+    @Override
+    public WalletDatabase read(File file) throws Exception
+    {
+      try (FileInputStream fin = new FileInputStream(file))
+      {
+        return WalletDatabase.parseFrom(fin);
+      }
+    }
+
+    @Override
+    public void write(WalletDatabase db, File file) throws Exception
+    {
+      AtomicFileOutputStream out = new AtomicFileOutputStream(file);
+      db.writeTo(out);
+      out.flush();
+      out.close();
+    }
+  };
+
+  private static volatile WalletFileCodec wallet_file_codec = RAW_FILE_CODEC;
+
+  public static void setWalletFileCodec(WalletFileCodec codec)
+  {
+    wallet_file_codec = (codec != null) ? codec : RAW_FILE_CODEC;
+  }
+
+  public static WalletFileCodec getWalletFileCodec()
+  {
+    return wallet_file_codec;
+  }
+
   public static WalletDatabase makeNewDatabase(Config config, NetworkParams params)
   {
     return makeNewDatabase(config, params, null);
@@ -500,9 +539,7 @@ public class WalletUtil
     LinkedList<WalletDatabase> found_db_list=new LinkedList<>();
     for(File f : files_to_read)
     {
-      FileInputStream fin = new FileInputStream(f);
-      WalletDatabase w = WalletDatabase.parseFrom(fin);
-      fin.close();
+      WalletDatabase w = wallet_file_codec.read(f);
 
       if (w.getNetwork().length() > 0)
       {
@@ -650,11 +687,7 @@ public class WalletUtil
     {
       throw new RuntimeException("SOMETHING VERY UNLIKELY HAS OCCURED. ABORTING SAVE.");
     }
-    AtomicFileOutputStream out = new AtomicFileOutputStream(db_file);
-
-    db.writeTo(out);
-    out.flush();
-    out.close();
+    wallet_file_codec.write(db, db_file);
 
 
     { // Write readme file

@@ -27,6 +27,32 @@ java_library(
 )
 
 java_library(
+  name = "lib_android",
+  srcs = glob(
+    ["src/*.java", "src/tls/*.java", "src/trie/*.java", "src/db/*.java", "src/db/lobstack/*.java"],
+    exclude = ["src/tls/CertGen.java"],
+  ),
+  deps = [
+    "//protolib:protogrpc",
+    "//protolib:snow_java_proto",
+    "@maven//:com_google_protobuf_protobuf_java",
+    "@maven//:com_google_protobuf_protobuf_java_util",
+    "@maven//:org_apache_commons_commons_math3",
+    "@maven//:commons_codec_commons_codec",
+    "@maven//:com_google_guava_guava",
+    "@maven//:org_bouncycastle_bcprov_jdk18on",
+    "@maven//:com_thetransactioncompany_jsonrpc2_server",
+    "@maven//:net_minidev_json_smart",
+    "@maven//:com_thetransactioncompany_jsonrpc2_base",
+    "@maven//:junit_junit",
+    "@duckutil//:duckutil_lib",
+    "@duckutil//:lobstack_lib",
+    "@duckutil//:duckutil_jsonrpc_lib",
+    "@maven//:org_slf4j_slf4j_nop",
+    ],
+)
+
+java_library(
   name = "rocksdb",
   srcs = glob(["src/db/rocksdb/*.java"]),
   deps = [

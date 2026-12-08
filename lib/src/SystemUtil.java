@@ -63,6 +63,7 @@ public class SystemUtil
   public static boolean isJvm64Bit()
   {
     String bits = System.getProperty("sun.arch.data.model");
+    if (bits == null) return true;
     if (bits.equals("32")) return false;
 
     return true;

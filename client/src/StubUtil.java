@@ -3,11 +3,7 @@ package snowblossom.client;
 import com.google.common.collect.ImmutableMap;
 import duckutil.Config;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
-import io.grpc.netty.GrpcSslContexts;
-import io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.StreamObserver;
-import io.netty.handler.ssl.SslContext;
 import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.util.Collection;
@@ -20,8 +16,6 @@ import java.util.logging.Logger;
 import snowblossom.lib.AddressSpecHash;
 import snowblossom.lib.Globals;
 import snowblossom.lib.NetworkParams;
-import snowblossom.lib.SystemUtil;
-import snowblossom.lib.tls.SnowTrustManagerFactorySpi;
 import snowblossom.proto.NodeStatus;
 import snowblossom.proto.NullRequest;
 import snowblossom.proto.UserServiceGrpc.UserServiceBlockingStub;
@@ -31,6 +25,39 @@ import snowblossom.proto.UserServiceGrpc;
 public class StubUtil
 {
   private static final Logger logger = Logger.getLogger("snowblossom.client");
+
+  public interface ChannelFactory
+  {
+    ManagedChannel openChannel(
+      String host,
+      int port,
+      String scheme,
+      AddressSpecHash expected_key,
+      NetworkParams params)
+      throws Exception;
+  }
+
+  private static volatile ChannelFactory channel_factory;
+
+  public static void setChannelFactory(ChannelFactory factory)
+  {
+    channel_factory = factory;
+  }
+
+  private static ChannelFactory getChannelFactory()
+    throws Exception
+  {
+    ChannelFactory factory = channel_factory;
+    if (factory != null)
+    {
+      return factory;
+    }
+    factory = (ChannelFactory) Class.forName("snowblossom.client.NettyChannelFactory")
+      .getDeclaredConstructor()
+      .newInstance();
+    channel_factory = factory;
+    return factory;
+  }
 
   public static ManagedChannel openChannel(Config config, NetworkParams params)
     throws Exception
@@ -114,19 +141,10 @@ public class StubUtil
     if (scheme.equals("grpc"))
     {
       if (port == -1) port = params.getDefaultPort();
-      return ManagedChannelBuilder
-        .forAddress(host, port)
-        .usePlaintext()
-        .maxInboundMessageSize(params.getGrpcMaxMessageSize())
-        .build();
+      return getChannelFactory().openChannel(host, port, scheme, null, params);
     }
     else if (scheme.equals("grpc+tls"))
     {
-      if (!SystemUtil.isJvm64Bit())
-      {
-        logger.log(Level.SEVERE, "Unable to use grpc+tls without 64-bit JVM");
-        throw new Exception("64 bit JVM required for TLS");
-      }
       if (port == -1) port = params.getDefaultTlsPort();
       AddressSpecHash expected_key = null;
 
@@ -142,15 +160,7 @@ public class StubUtil
         }
       }
 
-      SslContext ssl_ctx = GrpcSslContexts.forClient()
-        .trustManager(SnowTrustManagerFactorySpi.getFactory(expected_key, params))
-        .build();
-      return NettyChannelBuilder
-        .forAddress(host, port)
-        .useTransportSecurity()
-        .sslContext(ssl_ctx)
-        .maxInboundMessageSize(params.getGrpcMaxMessageSize())
-        .build();
+      return getChannelFactory().openChannel(host, port, scheme, expected_key, params);
     }
     else
     {
@@ -196,7 +206,10 @@ public class StubUtil
       {
         logger.log(Level.INFO, "Error on uri: " + uri, e);
         mon.recordError(uri, e.toString());
-        mc.shutdownNow();
+        if (mc != null)
+        {
+          mc.shutdownNow();
+        }
       }
     }
     if (option_count == 0)

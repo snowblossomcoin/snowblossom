@@ -25,6 +25,32 @@ java_library(
     ],
 )
 
+java_library(
+  name = "client_android",
+  srcs = glob(
+    ["src/**/*.java", "src/*.java"],
+    exclude = ["src/NettyChannelFactory.java"],
+  ),
+  deps = [
+    "//protolib:protogrpc",
+    "//protolib:snow_java_proto",
+    "//lib:lib_android",
+    "@maven//:com_google_protobuf_protobuf_java",
+    "@maven//:com_google_protobuf_protobuf_java_util",
+    "@duckutil//:duckutil_lib",
+    "@duckutil//:lobstack_lib",
+    "@duckutil//:duckutil_jsonrpc_lib",
+    "@maven//:com_google_guava_guava",
+    "@maven//:com_thetransactioncompany_jsonrpc2_base",
+    "@maven//:com_thetransactioncompany_jsonrpc2_server",
+    "@maven//:net_minidev_json_smart",
+    "@maven//:org_bitcoinj_bitcoinj_core",
+    "@maven//:com_lambdaworks_scrypt",
+    "@maven//:io_grpc_grpc_api",
+    "@maven//:io_grpc_grpc_stub",
+    ],
+)
+
 java_test(
     name = "client.test.WalletTest",
     test_class = "client.test.WalletTest",
