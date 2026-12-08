@@ -6,9 +6,13 @@ import com.google.common.collect.ListMultimap;
 import duckutil.MetricLog;
 import io.grpc.ManagedChannel;
 import io.grpc.stub.StreamObserver;
-import java.util.List;
-import java.util.HashSet;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -39,7 +43,9 @@ public class PeerLink implements StreamObserver<PeerMessage>
   private boolean got_first_tip = false;
   private PeerInfo peer_info; //set immediately when we are client, set eventually otherwise
 
-  private Object plan_lock = new Object();
+  private static final long PREVIEW_RETRY_TIME = 60000L;
+
+  private final Object plan_lock = new Object();
 
   // Set of hashes that we have some sort of a plan to get already
   private HashSet<ChainHash> plan_block_set = new HashSet<>();
@@ -48,6 +54,13 @@ public class PeerLink implements StreamObserver<PeerMessage>
   // once we have it
   private SetMultimap<ChainHash, ChainHash> desire_block_map =
                      MultimapBuilder.hashKeys().hashSetValues().build();
+
+  // Parent hashes known to be in our DB (or ZERO_HASH for genesis) that still
+  // have desired child blocks waiting to be downloaded
+  private HashSet<ChainHash> frontier_parents = new HashSet<>();
+
+  // Maps a missing parent hash to the last time we requested a PreviewChain for it
+  private HashMap<ChainHash, Long> pending_preview_map = new HashMap<>();
 
   public PeerLink(SnowBlossomNode node, StreamObserver<PeerMessage> sink)
   {
@@ -242,32 +255,35 @@ public class PeerLink implements StreamObserver<PeerMessage>
         mlog.set("type","block");
         // Getting a block, we probably asked for it.  See if we can eat it.
         Block blk = msg.getBlock();
-        synchronized(desire_block_map)
-        {
-          desire_block_map.remove(
-            new ChainHash(blk.getHeader().getPrevBlockHash()),
-            new ChainHash(blk.getHeader().getSnowHash()));
-        }
+        ChainHash blk_hash = new ChainHash(blk.getHeader().getSnowHash());
+        ChainHash prev_hash = new ChainHash(blk.getHeader().getPrevBlockHash());
 
-        mlog.set("hash", new ChainHash(blk.getHeader().getSnowHash()).toString());
+        mlog.set("hash", blk_hash.toString());
         try
         {
           logger.fine(String.format("Got block shard:%d height:%d %s ",
             blk.getHeader().getShardId(),
             blk.getHeader().getBlockHeight(),
-            new ChainHash(blk.getHeader().getSnowHash()).toString() ));
+            blk_hash.toString() ));
           // will only open if we are actually interested in this shard
           node.openShard(blk.getHeader().getShardId());
-          if (node.getBlockIngestor(blk.getHeader().getShardId()).ingestBlock(blk))
-          { // we could eat it, think about getting more blocks
-            scanForBlocksToRequest(new ChainHash(blk.getHeader().getSnowHash()));
-
-            // Think about getting more blocks from desire map
+          BlockIngestor ingestor = node.getBlockIngestor(blk.getHeader().getShardId());
+          if (ingestor != null)
+          {
+            if (ingestor.ingestBlock(blk))
+            { // BlockIngestor notifies all links via Peerage.notifyBlockIngested,
+              // also ensure this link advances even if not registered in Peerage
+              onBlockIngested(blk_hash, prev_hash);
+            }
+            else if (node.getForgeInfo().getSummary(blk_hash) != null)
+            { // Already ingested via another link; still advance this link's frontier
+              onBlockIngested(blk_hash, prev_hash);
+            }
           }
         }
         catch(ValidationException ve)
         {
-          logger.info("Got a block %s that didn't validate - closing link");
+          logger.info(String.format("Got a block %s that didn't validate - closing link", blk_hash));
           close();
           throw(ve);
         }
@@ -421,39 +437,67 @@ public class PeerLink implements StreamObserver<PeerMessage>
     ChainHash hash = new ChainHash(bp.getSnowHash());
     logger.fine(String.format("Investigating preview s:%d h:%d - %s", bp.getShardId(), bp.getBlockHeight(), hash));
 
-    int shard_id = bp.getShardId();
     if (!node.getInterestShards().contains(bp.getShardId())) return;
     ChainHash prev = new ChainHash(bp.getPrevBlockHash());
 
-    boolean prev_plan;
-    synchronized(plan_lock)
+    if (node.getForgeInfo().getSummary(hash) != null)
     {
-      if (plan_block_set.contains(hash)) return; //already have a plan
-      prev_plan = plan_block_set.contains(prev);
-    }
-
-    if (node.getForgeInfo().getSummary(hash) != null) return; //already have it
-
-    if (bp.getBlockHeight() == 0)
-    {
-      logger.info("Requesting block: " + hash);
-        writeMessage( PeerMessage.newBuilder()
-          .setReqBlock(
-            RequestBlock.newBuilder().setBlockHash(hash.getBytes()).build())
-          .build());
-
+      boolean has_children = false;
       synchronized(plan_lock)
       {
-        plan_block_set.add(hash);
+        plan_block_set.remove(hash);
+        pending_preview_map.remove(hash);
+        if (desire_block_map.containsKey(hash))
+        {
+          frontier_parents.add(hash);
+          has_children = true;
+        }
       }
-      return;
+      if (has_children)
+      {
+        scanForBlocksToRequest(hash);
+      }
+      return; //already have it
     }
 
-    boolean prev_db = (node.getForgeInfo().getSummary(prev) != null);
-    if (prev_db)
+    boolean prev_db = (bp.getBlockHeight() == 0) || (node.getForgeInfo().getSummary(prev) != null);
+    boolean should_request_block = false;
+    boolean should_request_preview = false;
+
+    synchronized(plan_lock)
     {
-      // Request it now
-      if (node.getBlockIngestor(0).reserveBlock(hash))
+      pending_preview_map.remove(hash);
+
+      if (plan_block_set.contains(hash))
+      {
+        // Already planned; if prev is now in DB make sure it is tracked on the frontier
+        if (prev_db)
+        {
+          desire_block_map.put(prev, hash);
+          frontier_parents.add(prev);
+        }
+        return;
+      }
+
+      boolean prev_plan = plan_block_set.contains(prev);
+      plan_block_set.add(hash);
+      desire_block_map.put(prev, hash);
+
+      if (prev_db)
+      {
+        frontier_parents.add(prev);
+        should_request_block = true;
+      }
+      else if (!prev_plan)
+      {
+        pending_preview_map.put(prev, System.currentTimeMillis());
+        should_request_preview = true;
+      }
+    }
+
+    if (should_request_block)
+    {
+      if ((bp.getBlockHeight() == 0) || node.getBlockIngestor(0).reserveBlock(hash))
       {
         logger.info("Requesting block: " + hash);
         writeMessage( PeerMessage.newBuilder()
@@ -461,38 +505,22 @@ public class PeerLink implements StreamObserver<PeerMessage>
             RequestBlock.newBuilder().setBlockHash(hash.getBytes()).build())
           .build());
       }
-      synchronized(plan_lock)
-      {
-        plan_block_set.add(hash);
-      }
-      return;
     }
-    else
+    else if (should_request_preview)
     {
+      // If we don't have a plan to get the previous block
+      // and we don't have the previous block
+      // then request more previews
 
-      if (!prev_plan)
-      {
-        // If we don't have a plan to get the previous block
-        // and we don't have the previous block
-        // then request more previews
-
-        logger.info(String.format("Requesting preview at s:%d h:%d - %s", bp.getShardId(), bp.getBlockHeight()-1, prev));
-        writeMessage( PeerMessage.newBuilder()
-          .setReqPreviewChain(
-            RequestPreviewChain.newBuilder()
-              .setStartBlockHash( prev.getBytes() )
-              .setRequestedBlocksBack( Globals.MAX_PREVIEW_CHAIN_LENGTH )
-              .build()
-            )
-           .build());
-      }
-
-    }
-
-    synchronized(plan_lock)
-    {
-      plan_block_set.add(hash);
-      desire_block_map.put(prev, hash);
+      logger.info(String.format("Requesting preview at s:%d h:%d - %s", bp.getShardId(), bp.getBlockHeight()-1, prev));
+      writeMessage( PeerMessage.newBuilder()
+        .setReqPreviewChain(
+          RequestPreviewChain.newBuilder()
+            .setStartBlockHash( prev.getBytes() )
+            .setRequestedBlocksBack( Globals.MAX_PREVIEW_CHAIN_LENGTH )
+            .build()
+          )
+         .build());
     }
 
   }
@@ -513,38 +541,205 @@ public class PeerLink implements StreamObserver<PeerMessage>
     investigatePreviews(tip_info.getPreviewsList());
   }
 
+  /**
+   * Called when any block is confirmed ingested into the DB (via any link or local submission).
+   * Cleans up plan/desire tracking for block_hash and advances the download frontier to its children.
+   */
+  public void onBlockIngested(ChainHash block_hash, ChainHash prev_hash)
+  {
+    if (closed) return;
+
+    boolean has_children = false;
+    synchronized(plan_lock)
+    {
+      plan_block_set.remove(block_hash);
+      pending_preview_map.remove(block_hash);
+      if (prev_hash != null)
+      {
+        desire_block_map.remove(prev_hash, block_hash);
+        if (!desire_block_map.containsKey(prev_hash))
+        {
+          frontier_parents.remove(prev_hash);
+        }
+      }
+      if (desire_block_map.containsKey(block_hash))
+      {
+        frontier_parents.add(block_hash);
+        has_children = true;
+      }
+    }
+
+    if (has_children)
+    {
+      scanForBlocksToRequest(block_hash);
+    }
+  }
 
   /**
-   * This might be pretty slow - maybe not use this so much
+   * Periodically scans the small frontier of ready parents and stale preview requests
+   * so syncing recovers automatically if a block request or preview response was lost
+   * or reserved by another link that closed/timed out.
    */
-  private void scanForBlocksToRequest(ChainHash start)
+  public void scanReadyBlocks()
   {
-    synchronized(desire_block_map)
+    if (closed) return;
+
+    HashSet<ChainHash> parents_to_check = new HashSet<>();
+    ArrayList<Map.Entry<ChainHash, Long>> pending_snapshot;
+    long now = System.currentTimeMillis();
+
+    synchronized(plan_lock)
     {
-      ChainHash parent = start;
-      //for(ChainHash parent : desire_block_map.keySet())
+      parents_to_check.addAll(frontier_parents);
+
+      for(int shard_id : node.getActiveShards())
       {
-        if (node.getDB().getBlockSummaryMap().get(parent.getBytes())!=null)
+        BlockIngestor bi = node.getBlockIngestor(shard_id);
+        if (bi != null)
         {
-          for(ChainHash child : desire_block_map.get(parent))
+          BlockSummary head = bi.getHead();
+          if (head != null)
           {
-            if (node.getDB().getBlockSummaryMap().get(child.getBytes())==null)
+            ChainHash head_hash = new ChainHash(head.getHeader().getSnowHash());
+            if (desire_block_map.containsKey(head_hash))
             {
-              if (node.getBlockIngestor(0).reserveBlock(child))
-              {
-                logger.info("Requesting block from desire map: " + child);
-                writeMessage( PeerMessage.newBuilder()
-                  .setReqBlock(
-                    RequestBlock.newBuilder().setBlockHash(child.getBytes()).build())
-                  .build());
-              }
+              frontier_parents.add(head_hash);
+              parents_to_check.add(head_hash);
             }
-
           }
-
         }
       }
 
+      pending_snapshot = new ArrayList<>(pending_preview_map.entrySet());
+    }
+
+    ArrayList<ChainHash> previews_to_retry = new ArrayList<>();
+    for(Map.Entry<ChainHash, Long> me : pending_snapshot)
+    {
+      ChainHash hash = me.getKey();
+      if (node.getForgeInfo().getSummary(hash) != null)
+      {
+        synchronized(plan_lock)
+        {
+          pending_preview_map.remove(hash);
+          if (desire_block_map.containsKey(hash))
+          {
+            frontier_parents.add(hash);
+            parents_to_check.add(hash);
+          }
+        }
+      }
+      else if (now - me.getValue() > PREVIEW_RETRY_TIME)
+      {
+        synchronized(plan_lock)
+        {
+          if (pending_preview_map.containsKey(hash))
+          {
+            pending_preview_map.put(hash, now);
+            previews_to_retry.add(hash);
+          }
+        }
+      }
+    }
+
+    for(ChainHash parent : parents_to_check)
+    {
+      scanForBlocksToRequest(parent);
+    }
+
+    for(ChainHash prev : previews_to_retry)
+    {
+      logger.info("Retrying preview request at " + prev);
+      writeMessage( PeerMessage.newBuilder()
+        .setReqPreviewChain(
+          RequestPreviewChain.newBuilder()
+            .setStartBlockHash( prev.getBytes() )
+            .setRequestedBlocksBack( Globals.MAX_PREVIEW_CHAIN_LENGTH )
+            .build()
+          )
+         .build());
+    }
+  }
+
+  private void scanForBlocksToRequest(ChainHash start)
+  {
+    if (closed) return;
+
+    ArrayDeque<ChainHash> queue = new ArrayDeque<>();
+    HashSet<ChainHash> visited = new HashSet<>();
+    queue.add(start);
+    visited.add(start);
+
+    ArrayList<ChainHash> to_request = new ArrayList<>();
+
+    while(!queue.isEmpty())
+    {
+      ChainHash parent = queue.poll();
+      boolean parent_present = parent.equals(ChainHash.ZERO_HASH)
+        || (node.getForgeInfo().getSummary(parent) != null);
+      if (!parent_present) continue;
+
+      ArrayList<ChainHash> candidates;
+      synchronized(plan_lock)
+      {
+        if (!desire_block_map.containsKey(parent))
+        {
+          frontier_parents.remove(parent);
+          continue;
+        }
+        candidates = new ArrayList<>(desire_block_map.get(parent));
+      }
+
+      ArrayList<ChainHash> ingested_children = null;
+      for(ChainHash child : candidates)
+      {
+        if (node.getForgeInfo().getSummary(child) != null)
+        {
+          if (ingested_children == null) ingested_children = new ArrayList<>();
+          ingested_children.add(child);
+        }
+        else
+        {
+          if (parent.equals(ChainHash.ZERO_HASH) || node.getBlockIngestor(0).reserveBlock(child))
+          {
+            to_request.add(child);
+          }
+        }
+      }
+
+      if (ingested_children != null)
+      {
+        synchronized(plan_lock)
+        {
+          for(ChainHash child : ingested_children)
+          {
+            plan_block_set.remove(child);
+            pending_preview_map.remove(child);
+            desire_block_map.remove(parent, child);
+            if (desire_block_map.containsKey(child))
+            {
+              frontier_parents.add(child);
+              if (visited.add(child))
+              {
+                queue.add(child);
+              }
+            }
+          }
+          if (!desire_block_map.containsKey(parent))
+          {
+            frontier_parents.remove(parent);
+          }
+        }
+      }
+    }
+
+    for(ChainHash child : to_request)
+    {
+      logger.info("Requesting block from desire map: " + child);
+      writeMessage( PeerMessage.newBuilder()
+        .setReqBlock(
+          RequestBlock.newBuilder().setBlockHash(child.getBytes()).build())
+        .build());
     }
 
   }

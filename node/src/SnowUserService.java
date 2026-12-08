@@ -638,9 +638,13 @@ public class SnowUserService extends UserServiceGrpc.UserServiceImplBase impleme
         HistoryList.Builder hl = HistoryList.newBuilder();
         for(int shard : node.getActiveShards())
         {
-          hl.addAllEntries( 
-            AddressHistoryUtil.getHistory(spec_hash, node.getDB(), node.getBlockIngestor(shard).getHead(), shard).getEntriesList() 
-            );
+          BlockSummary head = node.getBlockIngestor(shard).getHead();
+          if (head != null)
+          {
+            hl.addAllEntries( 
+              AddressHistoryUtil.getHistory(spec_hash, node.getDB(), head, shard).getEntriesList() 
+              );
+          }
         }
         observer.onNext( hl.build());
         observer.onCompleted();

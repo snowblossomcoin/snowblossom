@@ -331,6 +331,24 @@ public class Peerage
     return highest_seen_header;
   }
 
+  /** Notify all open links that a block has been ingested so they can advance their sync frontiers */
+  public void notifyBlockIngested(ChainHash block_hash, ChainHash prev_hash)
+  {
+    ArrayList<PeerLink> link_list = new ArrayList<>(getLinkList());
+    Collections.shuffle(link_list);
+    for(PeerLink link : link_list)
+    {
+      try
+      {
+        link.onBlockIngested(block_hash, prev_hash);
+      }
+      catch(Throwable e)
+      {
+        link.close();
+      }
+    }
+  }
+
   /** Sends tips related to a particular shard_id */
   public void sendAllTips(int shard_id)
   {
@@ -552,6 +570,21 @@ public class Peerage
       pruneLinks();
       logger.fine("Connect to peers");
       connectToPeers();
+
+      ArrayList<PeerLink> scan_links = new ArrayList<>(getLinkList());
+      Collections.shuffle(scan_links);
+      for(PeerLink link : scan_links)
+      {
+        try
+        {
+          link.scanReadyBlocks();
+        }
+        catch(Throwable e)
+        {
+          link.close();
+        }
+      }
+
       Random rnd = new Random();
       // TODO - don't send all tips all the time
       // might want to do a rotation through shards

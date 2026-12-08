@@ -8,6 +8,7 @@ import duckutil.TimeRecordAuto;
 import java.io.FileOutputStream;
 import java.io.PrintStream;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.Set;
 import java.util.logging.Logger;
@@ -36,6 +37,7 @@ public class BlockIngestor implements ChainStateSource
   public static final int SUMMARY_VERSION = 6;
 
   private LRUCache<ChainHash, Long> block_pull_map = new LRUCache<>(2000);
+  private HashSet<ChainHash> in_flight_blocks = new HashSet<>();
   private LRUCache<ChainHash, Long> tx_cluster_pull_map = new LRUCache<>(2000);
 
   private final boolean tx_index;
@@ -161,8 +163,22 @@ public class BlockIngestor implements ChainStateSource
   public boolean ingestBlock(Block blk)
     throws ValidationException
   {
+    if (!blk.hasHeader())
+    {
+      throw new ValidationException("Header missing");
+    }
+    Validation.validateChainHash(blk.getHeader().getSnowHash(), "snow_hash");
+    ChainHash blockhash = new ChainHash(blk.getHeader().getSnowHash());
 
-    ChainHash blockhash;
+    if (db.getBlockSummaryMap().containsKey(blockhash.getBytes()))
+    {
+      return false;
+    }
+    if (!claimBlockIngest(blockhash))
+    {
+      return false;
+    }
+
     try(TimeRecordAuto tra_blk = TimeRecord.openAuto("BlockIngestor.ingestBlock");
       MetricLog mlog = new MetricLog())
     {
@@ -175,7 +191,6 @@ public class BlockIngestor implements ChainStateSource
         throw new ValidationException("Block for incorrect shard");
       }
 
-      blockhash = new ChainHash(blk.getHeader().getSnowHash());
       mlog.set("hash", blockhash.toString());
       mlog.set("height", blk.getHeader().getBlockHeight());
       mlog.set("shard", blk.getHeader().getShardId());
@@ -281,6 +296,11 @@ public class BlockIngestor implements ChainStateSource
         }
       }
 
+      if (node.getPeerage() != null)
+      {
+        node.getPeerage().notifyBlockIngested(blockhash, prevblock);
+      }
+
 
       ChainHash prev_hash = new ChainHash(blk.getHeader().getPrevBlockHash());
       logger.info(String.format("New block: Shard %d Height %d %s (tx:%d sz:%d) - from %s", shard_id, blk.getHeader().getBlockHeight(), blockhash, blk.getTransactionsCount(), blk.toByteString().size(),prev_hash ));
@@ -320,6 +340,10 @@ public class BlockIngestor implements ChainStateSource
         node.getPeerage().sendAllTips(summary.getHeader().getShardId());
       }
 
+    }
+    finally
+    {
+      releaseBlockIngest(blockhash);
     }
 
     return true;
@@ -432,10 +456,43 @@ public class BlockIngestor implements ChainStateSource
     return ShardUtil.getCoverSet(shard_id, params);
   }
 
+  private BlockIngestor getReservationCoordinator()
+  {
+    BlockIngestor root = node.getBlockIngestor(0);
+    return (root != null) ? root : this;
+  }
+
+  public boolean claimBlockIngest(ChainHash hash)
+  {
+    BlockIngestor coord = getReservationCoordinator();
+    synchronized(coord.block_pull_map)
+    {
+      if (coord.in_flight_blocks.contains(hash))
+      {
+        return false;
+      }
+      coord.in_flight_blocks.add(hash);
+      return true;
+    }
+  }
+
+  public void releaseBlockIngest(ChainHash hash)
+  {
+    BlockIngestor coord = getReservationCoordinator();
+    synchronized(coord.block_pull_map)
+    {
+      coord.in_flight_blocks.remove(hash);
+    }
+  }
+
   public boolean reserveBlock(ChainHash hash)
   {
     synchronized(block_pull_map)
     {
+      if (in_flight_blocks.contains(hash))
+      {
+        return false;
+      }
       long tm = System.currentTimeMillis();
       if (block_pull_map.containsKey(hash) && (block_pull_map.get(hash) + 15000L > tm))
       {

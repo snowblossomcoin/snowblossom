@@ -77,3 +77,18 @@ java_test(
     ]
 )
 
+java_test(
+    name = "node.test.PeerLinkSyncTest",
+    test_class = "node.test.PeerLinkSyncTest",
+    srcs = glob(["test/PeerLinkSyncTest.java"]),
+    deps = [
+        "//node:node",
+        "//lib:lib",
+        "//protolib:protogrpc",
+        "//protolib:snow_java_proto",
+        "@duckutil//:duckutil_lib",
+        "@maven//:io_grpc_grpc_stub",
+        "@maven//:com_google_protobuf_protobuf_java",
+    ]
+)
+
