@@ -74,7 +74,7 @@ public class MakeWalletPanel extends BasePanel
     main_radio_bg.add(import_seed_button);
     main_radio_bg.add(import_xpub_button);
 
-    seed_button.setSelected(true);
+    pqc1_button.setSelected(true);
 
     panel.add(seed_button, c);
     panel.add(old_std_button, c);
@@ -165,13 +165,13 @@ public class MakeWalletPanel extends BasePanel
         {
           config_out.println("key_mode=pqc1");
           config_map.put("key_mode", "pqc1");
-          config_map.put("key_count", "1");
+          config_map.put("key_count", "10");
         }
         else if (pqc_lite_button.isSelected())
         {
           config_out.println("key_mode=pqc_lite");
           config_map.put("key_mode", "pqc_lite");
-          config_map.put("key_count", "1");
+          config_map.put("key_count", "10");
         }
         else if (import_seed_button.isSelected())
         {

@@ -71,7 +71,7 @@ public class WalletUtil
       }
       else
       {
-        int count = config.getIntWithDefault("key_count", 8);
+        int count = config.getIntWithDefault("key_count", 10);
         for (int i = 0; i < count; i++)
         {
           genNewKey(WalletDatabase.newBuilder().build(), builder, config, params);
